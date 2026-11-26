@@ -13,6 +13,10 @@ Keep a Changelog and releases use Semantic Versioning.
   allowing a duplicated internal snapshot to become stale.
 - Reapply the latest target intent when an old `off` report arrives after a
   new power cycle has started.
+- Keep only one mutually exclusive Light color descriptor when desired state
+  is merged or restored.
+- Publish `ready` or `fault` diagnostic transitions even when a deferred target
+  command is rejected.
 
 ## [0.1.0] - 2026-11-26
 

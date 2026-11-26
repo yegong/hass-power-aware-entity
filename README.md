@@ -102,6 +102,8 @@ mypy custom_components/power_aware_entity
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and
 [SECURITY.md](SECURITY.md) for private vulnerability reporting guidance.
+The tested delayed-report cases are listed in
+[the power-cycle state transition matrix](docs/state-transition-matrix.md).
 
 ## License
 

@@ -11,6 +11,7 @@ pytest.importorskip("pytest_homeassistant_custom_component")
 from homeassistant.components.fan import FanEntityFeature
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_OFF, STATE_ON, STATE_UNAVAILABLE
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -33,7 +34,14 @@ def custom_integrations(enable_custom_integrations):
     """Allow loading the repository integration."""
 
 
-async def _setup(hass, *, diagnostics: bool = True, timeout: int = 60):
+async def _setup(
+    hass,
+    *,
+    diagnostics: bool = True,
+    timeout: int = 60,
+    initial_power: str = STATE_OFF,
+    initial_target: str = STATE_UNAVAILABLE,
+):
     calls: list[tuple[str, str, dict]] = []
 
     async def record(call):
@@ -47,11 +55,15 @@ async def _setup(hass, *, diagnostics: bool = True, timeout: int = 60):
     hass.services.async_register("switch", "turn_on", record)
     hass.services.async_register("switch", "turn_off", record)
     hass.services.async_register("light", "turn_on", record)
-    hass.states.async_set("switch.lamp_power", STATE_OFF)
+    hass.states.async_set("switch.lamp_power", initial_power)
     hass.states.async_set(
         "light.lamp",
-        STATE_UNAVAILABLE,
-        {"supported_color_modes": ["brightness"]},
+        initial_target,
+        {
+            "supported_color_modes": ["brightness"],
+            "color_mode": "brightness" if initial_target == STATE_ON else None,
+            "brightness": 90 if initial_target == STATE_ON else None,
+        },
     )
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -277,3 +289,194 @@ async def test_fast_power_cycle_does_not_trust_stale_source_states(hass) -> None
             {"entity_id": "light.lamp", "brightness": 90},
         )
     assert hass.states.get("light.lamp_power_aware").state == STATE_ON
+
+
+@pytest.mark.parametrize(
+    ("case", "unavailable_phase", "recovery", "expected"),
+    [
+        ("target_never_unavailable", None, None, "ready"),
+        ("target_unavailable_before_reopen", "before", STATE_ON, "ready"),
+        ("target_unavailable_after_reopen", "after", STATE_ON, "ready"),
+        ("target_off_after_reopen", "after", STATE_OFF, "ready"),
+        ("target_unavailable_before_timeout", "before", None, "fault"),
+        ("target_unavailable_after_timeout", "after", None, "fault"),
+    ],
+    ids=lambda value: (
+        value if isinstance(value, str) and value.startswith("target_") else None
+    ),
+)
+async def test_target_report_timing_matrix(
+    hass, case, unavailable_phase, recovery, expected
+) -> None:
+    """Cover target reports before, after, and absent from a fast power cycle."""
+
+    entry, _calls = await _setup(
+        hass,
+        timeout=5,
+        initial_power=STATE_ON,
+        initial_target=STATE_ON,
+    )
+    controller = entry.runtime_data.controller
+    controller.restore_desired(True, {"brightness": 90})
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await controller.async_turn_off()
+        if unavailable_phase == "before":
+            hass.states.async_set(
+                "light.lamp",
+                STATE_UNAVAILABLE,
+                {"supported_color_modes": ["brightness"]},
+            )
+            await hass.async_block_till_done()
+
+        await controller.async_turn_on({})
+
+        if unavailable_phase == "after":
+            delayed_state = STATE_OFF if recovery == STATE_OFF else STATE_UNAVAILABLE
+            hass.states.async_set(
+                "light.lamp",
+                delayed_state,
+                {"supported_color_modes": ["brightness"]},
+            )
+            await hass.async_block_till_done()
+
+        diagnostic = hass.states.get("sensor.lamp_power_aware_diagnostics")
+        assert diagnostic is not None, case
+        if unavailable_phase and recovery != STATE_OFF:
+            assert diagnostic.state == "starting", case
+
+        if recovery == STATE_ON:
+            hass.states.async_set(
+                "light.lamp",
+                STATE_ON,
+                {
+                    "supported_color_modes": ["brightness"],
+                    "color_mode": "brightness",
+                    "brightness": 90,
+                },
+            )
+            await hass.async_block_till_done()
+        elif expected == "fault":
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+            await hass.async_block_till_done()
+
+    diagnostic = hass.states.get("sensor.lamp_power_aware_diagnostics")
+    assert diagnostic is not None
+    assert diagnostic.state == expected, case
+
+
+@pytest.mark.parametrize(
+    "report_timing",
+    ["normal", "off_after_reopen", "no_intermediate_off"],
+)
+async def test_power_report_timing_matrix(hass, report_timing) -> None:
+    """Cover normal, late, and absent intermediate power reports."""
+
+    entry, _calls = await _setup(
+        hass,
+        initial_power=STATE_ON,
+        initial_target=STATE_ON,
+    )
+    controller = entry.runtime_data.controller
+    controller.restore_desired(True, {"brightness": 90})
+
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as service:
+        await controller.async_turn_off()
+        if report_timing == "normal":
+            hass.states.async_set("switch.lamp_power", STATE_OFF)
+            await hass.async_block_till_done()
+
+        await controller.async_turn_on({})
+
+        if report_timing == "off_after_reopen":
+            hass.states.async_set("switch.lamp_power", STATE_OFF)
+            await hass.async_block_till_done()
+
+        if report_timing != "no_intermediate_off":
+            hass.states.async_set("switch.lamp_power", STATE_ON)
+            await hass.async_block_till_done()
+
+        power_calls = [
+            call.args[:2]
+            for call in service.await_args_list
+            if call.args and call.args[0] == "switch"
+        ]
+        assert power_calls[:2] == [
+            ("switch", "turn_off"),
+            ("switch", "turn_on"),
+        ]
+
+    assert controller.state.desired.is_on is True
+    assert hass.states.get("light.lamp_power_aware").state == STATE_ON
+    assert hass.states.get("sensor.lamp_power_aware_diagnostics").state == "ready"
+
+
+async def test_deferred_light_color_uses_one_exclusive_descriptor(hass) -> None:
+    entry, _calls = await _setup(hass)
+    controller = entry.runtime_data.controller
+
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await controller.async_turn_on({"rgb_color": (1, 2, 3)})
+        await controller.async_turn_on({"color_temp_kelvin": 3000})
+
+    assert controller.state.desired.attributes == {"color_temp_kelvin": 3000}
+
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as service:
+        hass.states.async_set(
+            "switch.lamp_power",
+            STATE_ON,
+        )
+        hass.states.async_set(
+            "light.lamp",
+            STATE_OFF,
+            {
+                "supported_color_modes": ["color_temp", "rgb"],
+                "min_color_temp_kelvin": 2000,
+                "max_color_temp_kelvin": 6500,
+            },
+        )
+        await hass.async_block_till_done()
+
+        target_calls = [
+            call.args[:3]
+            for call in service.await_args_list
+            if call.args and call.args[0] == "light"
+        ]
+        assert target_calls
+        assert target_calls[-1][2] == {
+            "entity_id": "light.lamp",
+            "color_temp_kelvin": 3000,
+        }
+    controller.async_stop()
+
+
+async def test_diagnostic_leaves_starting_when_deferred_command_fails(hass) -> None:
+    entry, _calls = await _setup(
+        hass,
+        initial_power=STATE_ON,
+        initial_target=STATE_UNAVAILABLE,
+    )
+    controller = entry.runtime_data.controller
+    with patch("homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock):
+        await controller.async_turn_on({"brightness": 90})
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.lamp_power_aware_diagnostics").state == "starting"
+
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call",
+        new_callable=AsyncMock,
+        side_effect=HomeAssistantError("target rejected command"),
+    ):
+        hass.states.async_set(
+            "light.lamp",
+            STATE_OFF,
+            {"supported_color_modes": ["brightness"]},
+        )
+        await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.lamp_power_aware_diagnostics").state == "ready"
+    controller.async_stop()

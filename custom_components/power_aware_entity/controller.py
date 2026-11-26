@@ -12,9 +12,14 @@ from typing import Any
 
 from homeassistant.const import STATE_OFF, STATE_ON
 from homeassistant.core import Context, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later, async_track_state_change_event
 
-from .capability import filter_control_attributes, restorable_attributes
+from .capability import (
+    filter_control_attributes,
+    merge_control_attributes,
+    restorable_attributes,
+)
 from .model import PowerAwareState, RuntimeStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -166,6 +171,16 @@ class PowerAwareController:
             ):
                 self._begin_startup()
 
+    def _turn_desired_on(self, controls: dict[str, Any]) -> None:
+        """Merge user intent without retaining exclusive Light colors."""
+
+        self.state.desired.is_on = True
+        self.state.desired.attributes = merge_control_attributes(
+            self.target_domain,
+            self.state.desired.attributes,
+            controls,
+        )
+
     async def async_turn_on(self, attributes: dict[str, Any]) -> None:
         """Power on and apply controls now or after target startup."""
 
@@ -173,7 +188,7 @@ class PowerAwareController:
             controls = filter_control_attributes(self.target_domain, attributes)
             if not controls and not self.state.desired.attributes:
                 controls = dict(self.last_on_attributes)
-            self.state.desired.turn_on(controls)
+            self._turn_desired_on(controls)
             power = self.power_state
             target = self.target_state
             self.state.update_sources(
@@ -245,7 +260,7 @@ class PowerAwareController:
         """Store one advanced control and execute it when possible."""
 
         controls = filter_control_attributes(self.target_domain, attributes)
-        self.state.desired.turn_on(controls)
+        self._turn_desired_on(controls)
         power = self.power_state
         target = self.target_state
         if power is None or power.state != STATE_ON:
@@ -268,11 +283,7 @@ class PowerAwareController:
     def _begin_startup(self, *, force: bool = False) -> None:
         """Start one non-extendable timeout for the current power cycle."""
 
-        if (
-            not force
-            and self.state.status is RuntimeStatus.STARTING
-            and self._cancel_timeout
-        ):
+        if not force and self._cancel_timeout:
             return
         if force:
             self._cancel_startup_timer()
@@ -320,54 +331,66 @@ class PowerAwareController:
             power.state if power else None, target.state if target else None
         )
 
-        if entity_id == self.power_entity_id:
-            if new_state.state == STATE_OFF:
-                self._requested_power_on = False
-                self._target_command_pending = False
-                self._cancel_startup_timer()
-            elif new_state.state == STATE_ON and (
-                old_state is None or old_state.state != STATE_ON
-            ):
-                new_power_cycle = self._requested_power_on is not True
-                self._requested_power_on = True
-                if new_power_cycle:
-                    self._power_cycle_generation += 1
-                if not self.state.desired.is_on:
-                    self.state.desired.turn_on(self.last_on_attributes)
-                if target is None or not PowerAwareState.is_available(target.state):
-                    self._begin_startup(force=new_power_cycle)
-                elif new_power_cycle:
-                    await self._async_apply_desired()
+        try:
+            if entity_id == self.power_entity_id:
+                if new_state.state == STATE_OFF:
+                    self._requested_power_on = False
+                    self._target_command_pending = False
+                    self._cancel_startup_timer()
+                elif new_state.state == STATE_ON and (
+                    old_state is None or old_state.state != STATE_ON
+                ):
+                    new_power_cycle = self._requested_power_on is not True
+                    self._requested_power_on = True
+                    if new_power_cycle:
+                        self._power_cycle_generation += 1
+                    if not self.state.desired.is_on:
+                        self._turn_desired_on(self.last_on_attributes)
+                    if target is None or not PowerAwareState.is_available(target.state):
+                        self._begin_startup(force=new_power_cycle)
+                    else:
+                        self._cancel_startup_timer()
+                        if new_power_cycle:
+                            await self._async_apply_desired()
 
-        if entity_id == self.target_entity_id:
-            if new_state.state == STATE_ON:
-                self._target_command_pending = False
-                self.last_on_attributes = restorable_attributes(
-                    self.target_domain, new_state.attributes
+            if entity_id == self.target_entity_id:
+                if new_state.state == STATE_ON:
+                    self._target_command_pending = False
+                    self.last_on_attributes = restorable_attributes(
+                        self.target_domain, new_state.attributes
+                    )
+                became_available = PowerAwareState.is_available(new_state.state) and (
+                    old_state is None
+                    or not PowerAwareState.is_available(old_state.state)
                 )
-            became_available = PowerAwareState.is_available(new_state.state) and (
-                old_state is None or not PowerAwareState.is_available(old_state.state)
-            )
-            if became_available and power is not None and power.state == STATE_ON:
-                self._cancel_startup_timer()
-                self.state.update_sources(power.state, new_state.state)
-                if self.state.desired.is_on:
+                if became_available and power is not None and power.state == STATE_ON:
+                    self._cancel_startup_timer()
+                    self.state.update_sources(power.state, new_state.state)
+                    if self.state.desired.is_on:
+                        await self._async_apply_desired()
+                elif (
+                    new_state.state == STATE_OFF
+                    and power is not None
+                    and power.state == STATE_ON
+                    and self.state.desired.is_on
+                ):
                     await self._async_apply_desired()
-            elif (
-                new_state.state == STATE_OFF
-                and power is not None
-                and power.state == STATE_ON
-                and self.state.desired.is_on
-            ):
-                await self._async_apply_desired()
-            elif (
-                not PowerAwareState.is_available(new_state.state)
-                and power is not None
-                and power.state == STATE_ON
-                and previous_status is RuntimeStatus.READY
-            ):
-                self._begin_startup()
-        self._notify()
+                elif (
+                    not PowerAwareState.is_available(new_state.state)
+                    and power is not None
+                    and power.state == STATE_ON
+                    and self.state.desired.is_on
+                    and previous_status is RuntimeStatus.READY
+                ):
+                    self._begin_startup()
+        except HomeAssistantError:
+            self._target_command_pending = False
+            _LOGGER.exception(
+                "Unable to reconcile %s after a source state change",
+                self.target_entity_id,
+            )
+        finally:
+            self._notify()
 
     async def _async_apply_desired(self) -> None:
         """Apply the complete latest desired state to an available target."""
@@ -375,43 +398,47 @@ class PowerAwareController:
         if not self.state.desired.is_on:
             return
         self._target_command_pending = True
-        controls = dict(self.state.desired.attributes)
-        if self.target_domain == "fan":
-            turn_on_data = {
-                key: value
-                for key, value in controls.items()
-                if key in ("percentage", "preset_mode")
-            }
-        else:
-            turn_on_data = controls
-        await self.hass.services.async_call(
-            self.target_domain,
-            "turn_on",
-            {"entity_id": self.target_entity_id, **turn_on_data},
-            blocking=False,
-            context=Context(),
-        )
-        if self.target_domain == "fan":
-            if "direction" in controls:
-                await self.hass.services.async_call(
-                    "fan",
-                    "set_direction",
-                    {
-                        "entity_id": self.target_entity_id,
-                        "direction": controls["direction"],
-                    },
-                    blocking=False,
-                    context=Context(),
-                )
-            if "oscillating" in controls:
-                await self.hass.services.async_call(
-                    "fan",
-                    "oscillate",
-                    {
-                        "entity_id": self.target_entity_id,
-                        "oscillating": controls["oscillating"],
-                    },
-                    blocking=False,
-                    context=Context(),
-                )
+        try:
+            controls = dict(self.state.desired.attributes)
+            if self.target_domain == "fan":
+                turn_on_data = {
+                    key: value
+                    for key, value in controls.items()
+                    if key in ("percentage", "preset_mode")
+                }
+            else:
+                turn_on_data = controls
+            await self.hass.services.async_call(
+                self.target_domain,
+                "turn_on",
+                {"entity_id": self.target_entity_id, **turn_on_data},
+                blocking=False,
+                context=Context(),
+            )
+            if self.target_domain == "fan":
+                if "direction" in controls:
+                    await self.hass.services.async_call(
+                        "fan",
+                        "set_direction",
+                        {
+                            "entity_id": self.target_entity_id,
+                            "direction": controls["direction"],
+                        },
+                        blocking=False,
+                        context=Context(),
+                    )
+                if "oscillating" in controls:
+                    await self.hass.services.async_call(
+                        "fan",
+                        "oscillate",
+                        {
+                            "entity_id": self.target_entity_id,
+                            "oscillating": controls["oscillating"],
+                        },
+                        blocking=False,
+                        context=Context(),
+                    )
+        except HomeAssistantError:
+            self._target_command_pending = False
+            raise
         _LOGGER.debug("Applied deferred state to %s", self.target_entity_id)

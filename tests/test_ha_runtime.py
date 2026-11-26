@@ -225,3 +225,55 @@ async def test_fan_capabilities_and_deferred_controls(hass) -> None:
                 "preset_mode": "sleep",
             },
         )
+
+
+async def test_fast_power_cycle_does_not_trust_stale_source_states(hass) -> None:
+    entry, _calls = await _setup(hass)
+    controller = entry.runtime_data.controller
+    hass.states.async_set("switch.lamp_power", STATE_ON)
+    hass.states.async_set(
+        "light.lamp",
+        STATE_ON,
+        {"supported_color_modes": ["brightness"], "brightness": 90},
+    )
+    controller.restore_desired(True, {"brightness": 90})
+    await hass.async_block_till_done()
+
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as service:
+        # Neither source has reported the power cut yet. Reopening must still
+        # enqueue an ON command after the preceding OFF command.
+        await controller.async_turn_off()
+        await controller.async_turn_on({})
+
+        power_calls = [
+            call.args[:3]
+            for call in service.await_args_list
+            if call.args and call.args[0] == "switch"
+        ]
+        assert power_calls == [
+            ("switch", "turn_off", {"entity_id": "switch.lamp_power"}),
+            ("switch", "turn_on", {"entity_id": "switch.lamp_power"}),
+        ]
+
+    await hass.async_block_till_done()
+    assert hass.states.get("light.lamp_power_aware").state == STATE_ON
+
+    # A stale OFF report from the target's previous power cycle must not
+    # release the new ON intent. It is reconciled and remains optimistic.
+    with patch(
+        "homeassistant.core.ServiceRegistry.async_call", new_callable=AsyncMock
+    ) as service:
+        hass.states.async_set(
+            "light.lamp",
+            STATE_OFF,
+            {"supported_color_modes": ["brightness"]},
+        )
+        await hass.async_block_till_done()
+        assert service.await_args.args[:3] == (
+            "light",
+            "turn_on",
+            {"entity_id": "light.lamp", "brightness": 90},
+        )
+    assert hass.states.get("light.lamp_power_aware").state == STATE_ON

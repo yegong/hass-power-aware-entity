@@ -46,8 +46,6 @@ class PowerAwareState:
 
     desired: DesiredState = field(default_factory=DesiredState)
     status: RuntimeStatus = RuntimeStatus.OFF
-    power_state: str | None = None
-    target_state: str | None = None
     fault_reason: str | None = None
 
     @staticmethod
@@ -59,8 +57,6 @@ class PowerAwareState:
     def update_sources(self, power_state: str | None, target_state: str | None) -> None:
         """Update source snapshots without applying elapsed-time policy."""
 
-        self.power_state = power_state
-        self.target_state = target_state
         if not self.is_available(power_state):
             self.status = RuntimeStatus.POWER_UNAVAILABLE
             return
@@ -80,13 +76,13 @@ class PowerAwareState:
             else RuntimeStatus.TARGET_UNAVAILABLE
         )
 
-    def begin_starting(self) -> None:
-        """Enter startup unless the target is already usable."""
+    def begin_starting(self, target_state: str | None) -> None:
+        """Enter startup unless the current target state is already usable."""
 
         self.fault_reason = None
         self.status = (
             RuntimeStatus.READY
-            if self.is_available(self.target_state)
+            if self.is_available(target_state)
             else RuntimeStatus.STARTING
         )
 

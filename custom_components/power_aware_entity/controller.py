@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from time import monotonic
 from typing import Any
 
@@ -42,6 +43,9 @@ class PowerAwareController:
         self._unsub_states: Callable[[], None] | None = None
         self._subscribers: set[Callable[[], None]] = set()
         self._lock = asyncio.Lock()
+        self._requested_power_on: bool | None = None
+        self._power_cycle_generation = 0
+        self._target_command_pending = False
 
     @property
     def target_state(self):
@@ -70,6 +74,14 @@ class PowerAwareController:
     def available(self) -> bool:
         """Return proxy availability."""
 
+        power = self.power_state
+        target = self.target_state
+        if power is None or not PowerAwareState.is_available(power.state):
+            return False
+        if power.state == STATE_OFF:
+            return True
+        if target is not None and PowerAwareState.is_available(target.state):
+            return True
         return self.state.status not in (
             RuntimeStatus.FAULT,
             RuntimeStatus.POWER_UNAVAILABLE,
@@ -79,12 +91,17 @@ class PowerAwareController:
     def is_on(self) -> bool:
         """Return the effective proxy on state."""
 
-        if self.state.power_state != STATE_ON:
+        if not self.state.desired.is_on:
+            return False
+        power = self.power_state
+        if power is None or power.state != STATE_ON:
             return False
         target = self.target_state
         if target is not None and PowerAwareState.is_available(target.state):
+            if self._target_command_pending:
+                return True
             return target.state == STATE_ON
-        return self.state.desired.is_on
+        return True
 
     async def async_start(self) -> None:
         """Subscribe to both source entities."""
@@ -94,6 +111,7 @@ class PowerAwareController:
         self.state.update_sources(
             power.state if power else None, target.state if target else None
         )
+        self._requested_power_on = power is not None and power.state == STATE_ON
         if target is not None and target.state == STATE_ON:
             self.last_on_attributes = restorable_attributes(
                 self.target_domain, target.attributes
@@ -158,19 +176,38 @@ class PowerAwareController:
             self.state.desired.turn_on(controls)
             power = self.power_state
             target = self.target_state
+            self.state.update_sources(
+                power.state if power else None, target.state if target else None
+            )
             if power is None or not PowerAwareState.is_available(power.state):
-                self.state.update_sources(None, target.state if target else None)
                 self._notify()
                 return
-            if power.state != STATE_ON:
-                self._begin_startup()
+            new_power_cycle = self._requested_power_on is not True
+            self._requested_power_on = True
+            if new_power_cycle:
+                self._power_cycle_generation += 1
+            if new_power_cycle or power.state != STATE_ON:
+                self._begin_startup(force=new_power_cycle)
                 await self.hass.services.async_call(
                     "switch",
                     "turn_on",
                     {"entity_id": self.power_entity_id},
-                    blocking=False,
+                    blocking=True,
                     context=Context(),
                 )
+                power = self.power_state
+                target = self.target_state
+                self.state.update_sources(
+                    power.state if power else None,
+                    target.state if target else None,
+                )
+                if (
+                    power is not None
+                    and power.state == STATE_ON
+                    and target is not None
+                    and PowerAwareState.is_available(target.state)
+                ):
+                    await self._async_apply_desired()
             elif target is not None and PowerAwareState.is_available(target.state):
                 await self._async_apply_desired()
             else:
@@ -187,15 +224,21 @@ class PowerAwareController:
                     self.target_domain, target.attributes
                 )
             self.state.desired.turn_off()
+            self._requested_power_on = False
+            self._target_command_pending = False
             self._cancel_startup_timer()
             await self.hass.services.async_call(
                 "switch",
                 "turn_off",
                 {"entity_id": self.power_entity_id},
-                blocking=False,
+                blocking=True,
                 context=Context(),
             )
-            self.state.update_sources(STATE_OFF, target.state if target else None)
+            power = self.power_state
+            target = self.target_state
+            self.state.update_sources(
+                power.state if power else None, target.state if target else None
+            )
             self._notify()
 
     async def async_control(self, service: str, attributes: dict[str, Any]) -> None:
@@ -222,18 +265,30 @@ class PowerAwareController:
         self._notify()
 
     @callback
-    def _begin_startup(self) -> None:
+    def _begin_startup(self, *, force: bool = False) -> None:
         """Start one non-extendable timeout for the current power cycle."""
 
-        if self.state.status is RuntimeStatus.STARTING and self._cancel_timeout:
+        if (
+            not force
+            and self.state.status is RuntimeStatus.STARTING
+            and self._cancel_timeout
+        ):
             return
-        self.state.begin_starting()
+        if force:
+            self._cancel_startup_timer()
+        target = self.target_state
+        self.state.begin_starting(target.state if target else None)
         if self.state.status is RuntimeStatus.READY:
             return
         self.started_at = datetime.now().astimezone()
         self._started_monotonic = monotonic()
         self._cancel_timeout = async_call_later(
-            self.hass, self.startup_timeout, self._async_startup_timeout
+            self.hass,
+            self.startup_timeout,
+            partial(
+                self._async_startup_timeout,
+                generation=self._power_cycle_generation,
+            ),
         )
 
     @callback
@@ -243,7 +298,9 @@ class PowerAwareController:
             self._cancel_timeout = None
         self._started_monotonic = None
 
-    async def _async_startup_timeout(self, _now: datetime) -> None:
+    async def _async_startup_timeout(self, _now: datetime, *, generation: int) -> None:
+        if generation != self._power_cycle_generation:
+            return
         self._cancel_timeout = None
         self.state.startup_timed_out()
         self._notify()
@@ -265,19 +322,26 @@ class PowerAwareController:
 
         if entity_id == self.power_entity_id:
             if new_state.state == STATE_OFF:
+                self._requested_power_on = False
+                self._target_command_pending = False
                 self._cancel_startup_timer()
             elif new_state.state == STATE_ON and (
                 old_state is None or old_state.state != STATE_ON
             ):
+                new_power_cycle = self._requested_power_on is not True
+                self._requested_power_on = True
+                if new_power_cycle:
+                    self._power_cycle_generation += 1
                 if not self.state.desired.is_on:
                     self.state.desired.turn_on(self.last_on_attributes)
                 if target is None or not PowerAwareState.is_available(target.state):
-                    self._begin_startup()
-                else:
+                    self._begin_startup(force=new_power_cycle)
+                elif new_power_cycle:
                     await self._async_apply_desired()
 
         if entity_id == self.target_entity_id:
             if new_state.state == STATE_ON:
+                self._target_command_pending = False
                 self.last_on_attributes = restorable_attributes(
                     self.target_domain, new_state.attributes
                 )
@@ -289,6 +353,13 @@ class PowerAwareController:
                 self.state.update_sources(power.state, new_state.state)
                 if self.state.desired.is_on:
                     await self._async_apply_desired()
+            elif (
+                new_state.state == STATE_OFF
+                and power is not None
+                and power.state == STATE_ON
+                and self.state.desired.is_on
+            ):
+                await self._async_apply_desired()
             elif (
                 not PowerAwareState.is_available(new_state.state)
                 and power is not None
@@ -303,6 +374,7 @@ class PowerAwareController:
 
         if not self.state.desired.is_on:
             return
+        self._target_command_pending = True
         controls = dict(self.state.desired.attributes)
         if self.target_domain == "fan":
             turn_on_data = {

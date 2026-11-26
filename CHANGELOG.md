@@ -5,6 +5,15 @@ Keep a Changelog and releases use Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep rapid power-off/power-on commands ordered even while source state
+  reports are delayed.
+- Read actual power and target states directly from Home Assistant instead of
+  allowing a duplicated internal snapshot to become stale.
+- Reapply the latest target intent when an old `off` report arrives after a
+  new power cycle has started.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

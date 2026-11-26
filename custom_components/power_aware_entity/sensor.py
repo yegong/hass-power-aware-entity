@@ -61,12 +61,14 @@ class PowerAwareDiagnosticSensor(SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         controller = self._controller
+        power = controller.power_state
+        target = controller.target_state
         attributes: dict[str, Any] = {
             "power_entity_id": controller.power_entity_id,
             "target_entity_id": controller.target_entity_id,
             "proxy_entity_id": proxy_entity_id(controller.target_entity_id),
-            "power_state": controller.state.power_state,
-            "target_state": controller.state.target_state,
+            "power_state": power.state if power else None,
+            "target_state": target.state if target else None,
             "desired_state": "on" if controller.state.desired.is_on else "off",
             "pending_command": controller.state.status is RuntimeStatus.STARTING,
         }

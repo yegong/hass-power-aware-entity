@@ -1,0 +1,72 @@
+{
+  "title": "Power Aware Entity",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Select power and target entities",
+        "description": "Combine a physical power switch with one Light or Fan.",
+        "data": {
+          "power_entity_id": "Power switch",
+          "target_entity_id": "Target entity"
+        },
+        "data_description": {
+          "power_entity_id": "The switch that physically powers the target.",
+          "target_entity_id": "The Light or Fan whose advanced controls will be proxied."
+        }
+      },
+      "settings": {
+        "title": "Configure startup behavior",
+        "description": "The proxy waits for `{target_entity_id}` after power is enabled.",
+        "data": {
+          "startup_timeout": "Startup timeout",
+          "diagnostic_sensor_enabled": "Create diagnostic sensor"
+        },
+        "data_description": {
+          "startup_timeout": "Mark the proxy unavailable if the target does not come online within this time.",
+          "diagnostic_sensor_enabled": "Create a diagnostic entity containing runtime health data."
+        }
+      },
+      "reconfigure": {
+        "title": "Configure startup behavior",
+        "data": {
+          "startup_timeout": "Startup timeout",
+          "diagnostic_sensor_enabled": "Create diagnostic sensor"
+        }
+      }
+    },
+    "error": {
+      "entity_not_found": "The selected entity is not currently available.",
+      "invalid_power_domain": "The power entity must be a switch.",
+      "invalid_target_domain": "The target must be a Light or Fan.",
+      "recursive_source": "An entity created by this integration cannot be used as a source.",
+      "entity_id_conflict": "The generated entity ID is already in use.",
+      "entity_id_too_long": "The generated entity ID is too long."
+    },
+    "abort": {
+      "already_configured": "This target already has a Power Aware Entity helper.",
+      "reconfigure_successful": "Power Aware Entity configuration updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure startup behavior",
+        "data": {
+          "startup_timeout": "Startup timeout",
+          "diagnostic_sensor_enabled": "Create diagnostic sensor"
+        }
+      }
+    }
+  },
+  "entity": {
+    "light": {
+      "proxy": {"name": "{target_name} Power Aware"}
+    },
+    "fan": {
+      "proxy": {"name": "{target_name} Power Aware"}
+    },
+    "sensor": {
+      "diagnostics": {"name": "{target_name} Power Aware Diagnostics"}
+    }
+  }
+}

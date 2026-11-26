@@ -1,0 +1,38 @@
+{
+  "title": "供电感知实体",
+  "config": {
+    "step": {
+      "user": {
+        "title": "选择供电和目标实体",
+        "description": "将一个物理供电开关与一个灯或风扇组合。",
+        "data": {"power_entity_id": "供电开关", "target_entity_id": "目标实体"},
+        "data_description": {"power_entity_id": "为目标设备物理供电的开关。", "target_entity_id": "需要代理高级控制能力的灯或风扇。"}
+      },
+      "settings": {
+        "title": "配置启动行为",
+        "description": "供电打开后，代理将等待 `{target_entity_id}` 上线。",
+        "data": {"startup_timeout": "启动超时", "diagnostic_sensor_enabled": "创建诊断传感器"},
+        "data_description": {"startup_timeout": "目标未在此时间内上线时，将代理标记为不可用。", "diagnostic_sensor_enabled": "创建包含运行时健康信息的诊断实体。"}
+      },
+      "reconfigure": {
+        "title": "配置启动行为",
+        "data": {"startup_timeout": "启动超时", "diagnostic_sensor_enabled": "创建诊断传感器"}
+      }
+    },
+    "error": {
+      "entity_not_found": "所选实体当前不可用。",
+      "invalid_power_domain": "供电实体必须是开关。",
+      "invalid_target_domain": "目标实体必须是灯或风扇。",
+      "recursive_source": "本集成创建的实体不能作为源实体。",
+      "entity_id_conflict": "生成的实体 ID 已被占用。",
+      "entity_id_too_long": "生成的实体 ID 过长。"
+    },
+    "abort": {"already_configured": "该目标已经配置了供电感知实体。", "reconfigure_successful": "供电感知实体配置已更新。"}
+  },
+  "options": {"step": {"init": {"title": "配置启动行为", "data": {"startup_timeout": "启动超时", "diagnostic_sensor_enabled": "创建诊断传感器"}}}},
+  "entity": {
+    "light": {"proxy": {"name": "{target_name} 供电感知"}},
+    "fan": {"proxy": {"name": "{target_name} 供电感知"}},
+    "sensor": {"diagnostics": {"name": "{target_name} 供电感知诊断"}}
+  }
+}

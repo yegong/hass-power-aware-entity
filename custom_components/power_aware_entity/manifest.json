@@ -1,0 +1,12 @@
+{
+  "domain": "power_aware_entity",
+  "name": "Power Aware Entity",
+  "codeowners": [],
+  "config_flow": true,
+  "documentation": "https://github.com/yegong/hass-power-aware-entity",
+  "integration_type": "helper",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/yegong/hass-power-aware-entity/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
